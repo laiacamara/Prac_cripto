@@ -1,0 +1,1211 @@
+import math
+import hashlib
+import pickle
+from pathlib import Path
+import sys
+import time
+
+
+# ============================================================
+# CONFIGURACIÓ GENERAL
+# ============================================================
+
+# Carpeta del dataset. En el teu cas és la carpeta "9".
+DATASET_DIR = "9"
+
+# Taxa de falsos positius màxima que utilitzem a la pràctica.
+FALSE_POSITIVE_RATE = 0.05
+
+# Mides dels subconjunts demanats als exercicis 3 i 5.
+SIZES = [1000, 10000, 1000000]
+
+
+# ============================================================
+# FUNCIONS AUXILIARS PER LLEGIR EL DATASET
+# ============================================================
+
+
+def parse_password_from_line(line: str):
+    """
+    Extreu la contrasenya d'una línia del dataset.
+
+    El format esperat és:
+        email:password
+
+    Fem servir rsplit(':', 1) per dividir per l'últim ':' de la línia.
+    Així, si apareix algun ':' abans, no trenquem directament el format.
+    """
+
+    # Eliminem espais i salts de línia del principi i del final.
+    line = line.strip()
+
+    # Si la línia és buida, no conté cap contrasenya vàlida.
+    if not line:
+        return None
+
+    # Si no hi ha ':', no podem separar email i contrasenya.
+    if ":" not in line:
+        return None
+
+    # Dividim la línia en dues parts: tot el que hi ha abans de l'últim ':' i el password.
+    parts = line.rsplit(":", 1)
+
+    # Per seguretat, comprovem que realment tenim dues parts.
+    if len(parts) != 2:
+        return None
+
+    # Netegem espais sobrants.
+    email, password = parts[0].strip(), parts[1].strip()
+
+    # Si falta l'email o la contrasenya, descartem la línia.
+    if not email or not password:
+        return None
+
+    return password
+
+
+
+def iter_passwords_from_file(filepath: str):
+    """
+    Itera sobre totes les contrasenyes vàlides d'un fitxer.
+    """
+
+    # Obrim el fitxer ignorant errors de codificació, ja que el dataset pot tenir caràcters estranys.
+    with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            password = parse_password_from_line(line)
+
+            # Només retornem contrasenyes vàlides.
+            if password is not None:
+                yield password
+
+
+
+def iter_passwords_from_directory(directory: str):
+    """
+    Recorre tots els fitxers d'un directori i retorna les contrasenyes.
+    """
+
+    directory = Path(directory)
+
+    # Ordenem els fitxers pel nom per fer l'execució reproduïble.
+    for file_path in sorted(directory.iterdir(), key=lambda p: p.name):
+        if file_path.is_file():
+            yield from iter_passwords_from_file(str(file_path))
+
+
+
+def load_first_n_passwords(directory: str, n: int):
+    """
+    Carrega les primeres n contrasenyes del directori.
+    """
+
+    passwords = []
+
+    for password in iter_passwords_from_directory(directory):
+        passwords.append(password)
+
+        # Quan ja hem carregat n contrasenyes, parem.
+        if len(passwords) >= n:
+            break
+
+    return passwords
+
+
+# ============================================================
+# EXERCICI 1 - IMPLEMENTACIÓ DEL FILTRE DE BLOOM
+# ============================================================
+
+
+class BloomFilter:
+    def __init__(self, size: int, num_hashes: int):
+        """
+        Crea un filtre de Bloom.
+
+        size: nombre de bits del filtre.
+        num_hashes: nombre de funcions hash que farem servir.
+        """
+
+        if size <= 0:
+            raise ValueError("La mida del filtre ha de ser major que 0")
+
+        if num_hashes <= 0:
+            raise ValueError("El nombre de funcions hash ha de ser major que 0")
+
+        # Nombre total de bits del filtre.
+        self.size = size
+
+        # Nombre de funcions hash.
+        self.num_hashes = num_hashes
+
+        # Vector de bits implementat amb bytearray.
+        # Calen ceil(size / 8) bytes per guardar size bits.
+        self.bit_array = bytearray(math.ceil(size / 8))
+
+        # Nombre d'insercions realitzades.
+        # No necessàriament coincideix amb el nombre d'elements únics.
+        self.count = 0
+
+    def _set_bit(self, index: int) -> None:
+        """
+        Posa a 1 el bit situat a la posició index.
+        """
+
+        # Localitzem quin byte conté el bit.
+        byte_index = index // 8
+
+        # Localitzem la posició del bit dins del byte.
+        bit_index = index % 8
+
+        # Activem el bit corresponent amb una operació OR.
+        self.bit_array[byte_index] |= (1 << bit_index)
+
+    def _get_bit(self, index: int) -> int:
+        """
+        Retorna el valor del bit situat a la posició index.
+        """
+
+        # Localitzem el byte i el bit dins del byte.
+        byte_index = index // 8
+        bit_index = index % 8
+
+        # Desplacem el bit fins a la posició 0 i ens quedem amb l'últim bit.
+        return (self.bit_array[byte_index] >> bit_index) & 1
+
+    def _hashes(self, item: str):
+        """
+        Genera num_hashes posicions del filtre.
+
+        En aquesta primera versió fem servir SHA-256 amb llavors diferents.
+        Això simula diverses funcions hash independents.
+        """
+
+        # Convertim la contrasenya a bytes.
+        item_bytes = item.encode("utf-8", errors="ignore")
+
+        # Generem tants hashos com indiqui self.num_hashes.
+        for i in range(self.num_hashes):
+            # Cada llavor genera una sortida diferent.
+            seed = f"seed_{i}_".encode("utf-8")
+
+            # Calculem SHA-256 de la llavor concatenada amb l'element.
+            digest = hashlib.sha256(seed + item_bytes).digest()
+
+            # Convertim el hash a enter.
+            value = int.from_bytes(digest, byteorder="big")
+
+            # Reduïm el valor al rang [0, size - 1].
+            yield value % self.size
+
+    def add(self, item: str) -> None:
+        """
+        Afegeix un element al filtre.
+        """
+
+        # Marquem a 1 totes les posicions generades pels hashos.
+        for index in self._hashes(item):
+            self._set_bit(index)
+
+        # Comptem una nova inserció.
+        self.count += 1
+
+    def contains(self, item: str) -> bool:
+        """
+        Comprova si un element podria estar al filtre.
+
+        Si algun bit és 0, l'element segur que no hi és.
+        Si tots són 1, l'element podria estar-hi o podria ser un fals positiu.
+        """
+
+        for index in self._hashes(item):
+            if self._get_bit(index) == 0:
+                return False
+
+        return True
+
+    def __contains__(self, item: str) -> bool:
+        """
+        Permet utilitzar la sintaxi: item in bloom_filter.
+        """
+        return self.contains(item)
+
+    def save(self, filepath: str) -> None:
+        """
+        Desa el filtre a disc amb pickle.
+        """
+
+        data = {
+            "size": self.size,
+            "num_hashes": self.num_hashes,
+            "bit_array": self.bit_array,
+            "count": self.count,
+        }
+
+        with open(filepath, "wb") as f:
+            pickle.dump(data, f)
+
+    @classmethod
+    def load(cls, filepath: str):
+        """
+        Carrega un filtre de Bloom desat prèviament.
+        """
+
+        with open(filepath, "rb") as f:
+            data = pickle.load(f)
+
+        bf = cls(data["size"], data["num_hashes"])
+        bf.bit_array = data["bit_array"]
+        bf.count = data.get("count", 0)
+
+        return bf
+
+    def bit_size_bytes(self) -> int:
+        """
+        Retorna la mida real del vector de bits en bytes.
+        """
+        return len(self.bit_array)
+
+    def __repr__(self) -> str:
+        """
+        Representació llegible del filtre.
+        """
+        return (
+            f"BloomFilter(size={self.size}, num_hashes={self.num_hashes}, "
+            f"count={self.count}, bytes={len(self.bit_array)})"
+        )
+
+
+
+def build_bloom_from_directory(directory: str, size: int, num_hashes: int, limit: int = None):
+    """
+    Construeix un filtre de Bloom a partir de les contrasenyes d'un directori.
+    """
+
+    bf = BloomFilter(size=size, num_hashes=num_hashes)
+
+    added = 0
+
+    for password in iter_passwords_from_directory(directory):
+        bf.add(password)
+        added += 1
+
+        # Si s'ha indicat un límit, parem en arribar-hi.
+        if limit is not None and added >= limit:
+            break
+
+    return bf
+
+
+
+def exercise_1_tests():
+    """
+    Proves de l'exercici 1.
+    """
+
+    print("=" * 60)
+    print("EXERCICI 1 - IMPLEMENTACIÓ DEL FILTRE DE BLOOM")
+    print("=" * 60)
+
+    # Creem un filtre petit de prova.
+    bf = BloomFilter(size=10000, num_hashes=5)
+
+    # Afegim unes quantes contrasenyes manualment.
+    passwords_to_add = ["hola", "1234", "password", "admin"]
+
+    for pwd in passwords_to_add:
+        bf.add(pwd)
+
+    print(bf)
+
+    # Comprovem elements que hem afegit i elements que no hem afegit.
+    test_passwords = ["hola", "1234", "iloveyou", "admin", "qwerty"]
+
+    for pwd in test_passwords:
+        print(f"{pwd}: {bf.contains(pwd)}")
+
+    # Provem guardar i carregar el filtre.
+    bf.save("bloom_ex1.pkl")
+    bf_loaded = BloomFilter.load("bloom_ex1.pkl")
+
+    print("Filtre carregat:")
+    print(bf_loaded)
+    print()
+
+
+# ============================================================
+# EXERCICI 2 - SELECCIÓ ÒPTIMA DE PARÀMETRES
+# ============================================================
+
+
+
+def select_optimal_bloom_parameters(expected_elements: int, false_positive_rate: float):
+    """
+    Calcula els paràmetres òptims d'un filtre de Bloom.
+
+    expected_elements: nombre esperat d'elements.
+    false_positive_rate: taxa de falsos positius desitjada.
+
+    Fórmules:
+        m = -(n * ln(p)) / (ln(2)^2)
+        k = (m / n) * ln(2)
+    """
+
+    if expected_elements <= 0:
+        raise ValueError("expected_elements ha de ser > 0")
+
+    if not (0 < false_positive_rate < 1):
+        raise ValueError("false_positive_rate ha d'estar entre 0 i 1")
+
+    n = expected_elements
+    p = false_positive_rate
+
+    # Nombre òptim de bits.
+    m = -(n * math.log(p)) / (math.log(2) ** 2)
+
+    # Nombre òptim de funcions hash.
+    k = (m / n) * math.log(2)
+
+    # Arrodonim la mida cap amunt perquè necessitem un nombre enter de bits.
+    m_bits = math.ceil(m)
+
+    # Arrodonim k al nombre enter més proper i garantim que com a mínim sigui 1.
+    k_hashes = max(1, round(k))
+
+    # Convertim bits a bytes.
+    m_bytes = math.ceil(m_bits / 8)
+
+    return m_bits, k_hashes, m_bytes
+
+
+
+def exercise_2_tests():
+    """
+    Proves de l'exercici 2.
+    """
+
+    print("=" * 60)
+    print("EXERCICI 2 - PARÀMETRES ÒPTIMS")
+    print("=" * 60)
+
+    n = 1_000_000
+    p = 0.05
+
+    m, k, m_bytes = select_optimal_bloom_parameters(n, p)
+
+    print(f"Elements esperats              : {n}")
+    print(f"Taxa de falsos positius        : {p}")
+    print(f"Mida òptima del filtre (bits)  : {m}")
+    print(f"Nombre òptim de funcions hash  : {k}")
+    print(f"Mida aproximada en bytes       : {m_bytes}")
+    print()
+
+
+# ============================================================
+# EXERCICI 3 - COMPARATIVA BLOOM FILTER VS SET
+# ============================================================
+
+
+
+def approximate_set_size_bytes(s):
+    """
+    Estima la mida d'un set de Python.
+
+    Aquesta mida és aproximada, perquè sys.getsizeof no sempre inclou
+    tota la memòria interna de manera perfecta.
+    """
+
+    total = sys.getsizeof(s)
+
+    # Sumem també la mida de cada string guardada dins el set.
+    for item in s:
+        total += sys.getsizeof(item)
+
+    return total
+
+
+
+def measure_lookup_time_bloom(bloom_filter, queries):
+    """
+    Mesura el temps de consulta en un filtre de Bloom.
+    """
+
+    start = time.perf_counter()
+
+    for q in queries:
+        bloom_filter.contains(q)
+
+    end = time.perf_counter()
+
+    return end - start
+
+
+
+def measure_lookup_time_set(s, queries):
+    """
+    Mesura el temps de consulta en un set.
+    """
+
+    start = time.perf_counter()
+
+    for q in queries:
+        q in s
+
+    end = time.perf_counter()
+
+    return end - start
+
+
+
+def generate_negative_queries(existing_set, n):
+    """
+    Genera consultes que segur que no són al conjunt.
+    """
+
+    negative_queries = []
+    i = 0
+
+    while len(negative_queries) < n:
+        candidate = f"__NOT_IN_DATASET__{i}__"
+
+        if candidate not in existing_set:
+            negative_queries.append(candidate)
+
+        i += 1
+
+    return negative_queries
+
+
+
+def measure_false_positive_rate(bloom_filter, negative_queries):
+    """
+    Calcula la taxa de falsos positius.
+
+    Com que negative_queries conté elements que sabem que no existeixen,
+    cada True del filtre és un fals positiu.
+    """
+
+    if len(negative_queries) == 0:
+        return 0.0
+
+    false_positives = 0
+
+    for q in negative_queries:
+        if bloom_filter.contains(q):
+            false_positives += 1
+
+    return false_positives / len(negative_queries)
+
+
+
+def compare_bloom_vs_set(passwords, false_positive_rate=0.05, negative_sample_size=5000):
+    """
+    Compara un filtre de Bloom amb un set.
+
+    Utilitzem contrasenyes úniques perquè un filtre de Bloom representa
+    un conjunt, no una llista amb repetits.
+    """
+
+    # Eliminem duplicats per fer una comparació justa.
+    unique_passwords = list(set(passwords))
+    n = len(unique_passwords)
+
+    # Calculem els paràmetres òptims del Bloom filter.
+    m, k, _ = select_optimal_bloom_parameters(n, false_positive_rate)
+
+    # -----------------------------
+    # Construcció del Bloom filter
+    # -----------------------------
+    bloom = BloomFilter(size=m, num_hashes=k)
+
+    start = time.perf_counter()
+
+    for pwd in unique_passwords:
+        bloom.add(pwd)
+
+    bloom_insert_time = time.perf_counter() - start
+    bloom_memory = bloom.bit_size_bytes()
+
+    # -----------------------------
+    # Construcció del set
+    # -----------------------------
+    start = time.perf_counter()
+
+    exact_set = set(unique_passwords)
+
+    set_insert_time = time.perf_counter() - start
+    set_memory = approximate_set_size_bytes(exact_set)
+
+    # -----------------------------
+    # Consultes positives
+    # -----------------------------
+    bloom_lookup_present = measure_lookup_time_bloom(bloom, unique_passwords)
+    set_lookup_present = measure_lookup_time_set(exact_set, unique_passwords)
+
+    # -----------------------------
+    # Consultes negatives
+    # -----------------------------
+    negative_queries = generate_negative_queries(exact_set, negative_sample_size)
+
+    bloom_lookup_absent = measure_lookup_time_bloom(bloom, negative_queries)
+    set_lookup_absent = measure_lookup_time_set(exact_set, negative_queries)
+
+    # -----------------------------
+    # Taxa de falsos positius
+    # -----------------------------
+    fp_rate = measure_false_positive_rate(bloom, negative_queries)
+
+    return {
+        "n": n,
+        "m": m,
+        "k": k,
+        "bloom_insert_time": bloom_insert_time,
+        "set_insert_time": set_insert_time,
+        "bloom_lookup_present": bloom_lookup_present,
+        "set_lookup_present": set_lookup_present,
+        "bloom_lookup_absent": bloom_lookup_absent,
+        "set_lookup_absent": set_lookup_absent,
+        "bloom_memory": bloom_memory,
+        "set_memory": set_memory,
+        "false_positive_rate": fp_rate,
+    }
+
+
+
+def print_ex3_results(results):
+    """
+    Mostra els resultats de la comparativa Bloom filter vs set.
+    """
+
+    print("=" * 60)
+    print(f"EXERCICI 3 - BLOOM FILTER VS SET (n = {results['n']})")
+    print("=" * 60)
+
+    print(f"m (bits)                        : {results['m']}")
+    print(f"k (funcions hash)               : {results['k']}")
+
+    print("\nTemps d'afegir elements")
+    print(f"Bloom filter                    : {results['bloom_insert_time']:.6f} s")
+    print(f"Set                             : {results['set_insert_time']:.6f} s")
+
+    print("\nTemps de comprovar pertinença (elements presents)")
+    print(f"Bloom filter                    : {results['bloom_lookup_present']:.6f} s")
+    print(f"Set                             : {results['set_lookup_present']:.6f} s")
+
+    print("\nTemps de comprovar pertinença (elements absents)")
+    print(f"Bloom filter                    : {results['bloom_lookup_absent']:.6f} s")
+    print(f"Set                             : {results['set_lookup_absent']:.6f} s")
+
+    print("\nMida de l'estructura")
+    print(f"Bloom filter                    : {results['bloom_memory']} bytes")
+    print(f"Set                             : {results['set_memory']} bytes")
+
+    print("\nTaxa de falsos positius")
+    print(f"Bloom filter                    : {results['false_positive_rate']:.6f}")
+    print("Set                             : 0.000000")
+    print()
+
+
+
+def exercise_3_tests():
+    """
+    Proves de l'exercici 3 amb 1K, 10K i 1M contrasenyes.
+    """
+
+    print("=" * 60)
+    print("EXERCICI 3 - COMPARATIVA BLOOM FILTER VS SET")
+    print("=" * 60)
+
+    for requested_n in SIZES:
+        passwords = load_first_n_passwords(DATASET_DIR, requested_n)
+
+        print(f"Contrasenyes demanades          : {requested_n}")
+        print(f"Contrasenyes carregades         : {len(passwords)}")
+        print(f"Contrasenyes úniques carregades : {len(set(passwords))}")
+        print()
+
+        results = compare_bloom_vs_set(
+            passwords,
+            false_positive_rate=FALSE_POSITIVE_RATE,
+            negative_sample_size=5000,
+        )
+
+        print_ex3_results(results)
+
+
+# ============================================================
+# EXERCICI 4 - FILTRE DE BLOOM AMB DOBLE HASHING
+# ============================================================
+
+
+class BloomFilterDoubleHashing:
+    def __init__(self, size: int, num_hashes: int):
+        """
+        Crea un filtre de Bloom que utilitza doble hashing.
+        """
+
+        if size <= 0:
+            raise ValueError("La mida del filtre ha de ser major que 0")
+
+        if num_hashes <= 0:
+            raise ValueError("El nombre de funcions hash ha de ser major que 0")
+
+        self.size = size
+        self.num_hashes = num_hashes
+        self.bit_array = bytearray(math.ceil(size / 8))
+        self.count = 0
+
+    def _set_bit(self, index: int) -> None:
+        """
+        Posa a 1 el bit indicat.
+        """
+
+        byte_index = index // 8
+        bit_index = index % 8
+        self.bit_array[byte_index] |= (1 << bit_index)
+
+    def _get_bit(self, index: int) -> int:
+        """
+        Retorna el valor del bit indicat.
+        """
+
+        byte_index = index // 8
+        bit_index = index % 8
+        return (self.bit_array[byte_index] >> bit_index) & 1
+
+    def _hashes(self, item: str):
+        """
+        Genera els índexs del filtre amb doble hashing.
+
+        Fórmula:
+            g_i(x) = (h1(x) + i * h2(x)) mod m
+        """
+
+        item_bytes = item.encode("utf-8", errors="ignore")
+
+        # Calculem només dos hashos base.
+        h1_digest = hashlib.sha256(b"h1_" + item_bytes).digest()
+        h2_digest = hashlib.sha256(b"h2_" + item_bytes).digest()
+
+        # Convertim els hashos a enters.
+        h1 = int.from_bytes(h1_digest, byteorder="big")
+        h2 = int.from_bytes(h2_digest, byteorder="big")
+
+        # Evitem que h2 sigui 0, perquè llavors tots els índexs serien iguals.
+        if h2 == 0:
+            h2 = 1
+
+        # Generem les k posicions a partir de h1 i h2.
+        for i in range(self.num_hashes):
+            yield (h1 + i * h2) % self.size
+
+    def add(self, item: str) -> None:
+        """
+        Afegeix un element al filtre.
+        """
+
+        for index in self._hashes(item):
+            self._set_bit(index)
+
+        self.count += 1
+
+    def contains(self, item: str) -> bool:
+        """
+        Comprova si un element podria estar al filtre.
+        """
+
+        for index in self._hashes(item):
+            if self._get_bit(index) == 0:
+                return False
+
+        return True
+
+    def __contains__(self, item: str) -> bool:
+        return self.contains(item)
+
+    def save(self, filepath: str) -> None:
+        """
+        Desa el filtre a disc.
+        """
+
+        data = {
+            "size": self.size,
+            "num_hashes": self.num_hashes,
+            "bit_array": self.bit_array,
+            "count": self.count,
+        }
+
+        with open(filepath, "wb") as f:
+            pickle.dump(data, f)
+
+    @classmethod
+    def load(cls, filepath: str):
+        """
+        Carrega un filtre de doble hashing des de disc.
+        """
+
+        with open(filepath, "rb") as f:
+            data = pickle.load(f)
+
+        bf = cls(data["size"], data["num_hashes"])
+        bf.bit_array = data["bit_array"]
+        bf.count = data.get("count", 0)
+
+        return bf
+
+    def bit_size_bytes(self) -> int:
+        """
+        Retorna la mida del vector de bits en bytes.
+        """
+        return len(self.bit_array)
+
+    def __repr__(self) -> str:
+        return (
+            f"BloomFilterDoubleHashing(size={self.size}, "
+            f"num_hashes={self.num_hashes}, count={self.count}, "
+            f"bytes={len(self.bit_array)})"
+        )
+
+
+
+def exercise_4_tests():
+    """
+    Proves bàsiques de la implementació amb doble hashing.
+    """
+
+    print("=" * 60)
+    print("EXERCICI 4 - DOBLE HASHING")
+    print("=" * 60)
+
+    # Creem un filtre de prova amb doble hashing.
+    bf_double = BloomFilterDoubleHashing(size=10000, num_hashes=5)
+
+    passwords_to_add = ["hola", "1234", "password", "admin"]
+
+    for pwd in passwords_to_add:
+        bf_double.add(pwd)
+
+    print(bf_double)
+
+    test_passwords = ["hola", "1234", "iloveyou", "admin", "qwerty"]
+
+    for pwd in test_passwords:
+        print(f"{pwd}: {bf_double.contains(pwd)}")
+
+    # Provem guardar i carregar.
+    bf_double.save("bloom_double_ex4.pkl")
+    bf_double_loaded = BloomFilterDoubleHashing.load("bloom_double_ex4.pkl")
+
+    print("Filtre doble hashing carregat:")
+    print(bf_double_loaded)
+    print()
+
+
+# ============================================================
+# EXERCICI 5 - HASH INDEPENDENTS VS DOBLE HASHING
+# ============================================================
+
+
+
+def compare_independent_vs_double(passwords, false_positive_rate=0.05, negative_sample_size=5000):
+    """
+    Compara la implementació original amb la versió amb doble hashing.
+    """
+
+    unique_passwords = list(set(passwords))
+    n = len(unique_passwords)
+
+    m, k, _ = select_optimal_bloom_parameters(n, false_positive_rate)
+
+    # -----------------------------
+    # Bloom amb hashos independents
+    # -----------------------------
+    bloom_indep = BloomFilter(size=m, num_hashes=k)
+
+    start = time.perf_counter()
+
+    for pwd in unique_passwords:
+        bloom_indep.add(pwd)
+
+    indep_insert_time = time.perf_counter() - start
+
+    # -----------------------------
+    # Bloom amb doble hashing
+    # -----------------------------
+    bloom_double = BloomFilterDoubleHashing(size=m, num_hashes=k)
+
+    start = time.perf_counter()
+
+    for pwd in unique_passwords:
+        bloom_double.add(pwd)
+
+    double_insert_time = time.perf_counter() - start
+
+    # -----------------------------
+    # Consultes positives
+    # -----------------------------
+    indep_lookup_present = measure_lookup_time_bloom(bloom_indep, unique_passwords)
+    double_lookup_present = measure_lookup_time_bloom(bloom_double, unique_passwords)
+
+    # -----------------------------
+    # Consultes negatives
+    # -----------------------------
+    exact_set = set(unique_passwords)
+    negative_queries = generate_negative_queries(exact_set, negative_sample_size)
+
+    indep_lookup_absent = measure_lookup_time_bloom(bloom_indep, negative_queries)
+    double_lookup_absent = measure_lookup_time_bloom(bloom_double, negative_queries)
+
+    # -----------------------------
+    # Taxa de falsos positius
+    # -----------------------------
+    indep_fp_rate = measure_false_positive_rate(bloom_indep, negative_queries)
+    double_fp_rate = measure_false_positive_rate(bloom_double, negative_queries)
+
+    return {
+        "n": n,
+        "m": m,
+        "k": k,
+        "indep_insert_time": indep_insert_time,
+        "double_insert_time": double_insert_time,
+        "indep_lookup_present": indep_lookup_present,
+        "double_lookup_present": double_lookup_present,
+        "indep_lookup_absent": indep_lookup_absent,
+        "double_lookup_absent": double_lookup_absent,
+        "indep_memory": bloom_indep.bit_size_bytes(),
+        "double_memory": bloom_double.bit_size_bytes(),
+        "indep_false_positive_rate": indep_fp_rate,
+        "double_false_positive_rate": double_fp_rate,
+    }
+
+
+
+def print_ex5_results(results):
+    """
+    Mostra els resultats de l'exercici 5.
+    """
+
+    print("=" * 60)
+    print(f"EXERCICI 5 - HASH INDEPENDENTS VS DOBLE HASHING (n = {results['n']})")
+    print("=" * 60)
+
+    print(f"m (bits)                        : {results['m']}")
+    print(f"k (funcions hash)               : {results['k']}")
+
+    print("\nTemps d'afegir elements")
+    print(f"Hash independents               : {results['indep_insert_time']:.6f} s")
+    print(f"Doble hashing                   : {results['double_insert_time']:.6f} s")
+
+    print("\nTemps de comprovar pertinença (elements presents)")
+    print(f"Hash independents               : {results['indep_lookup_present']:.6f} s")
+    print(f"Doble hashing                   : {results['double_lookup_present']:.6f} s")
+
+    print("\nTemps de comprovar pertinença (elements absents)")
+    print(f"Hash independents               : {results['indep_lookup_absent']:.6f} s")
+    print(f"Doble hashing                   : {results['double_lookup_absent']:.6f} s")
+
+    print("\nMida de l'estructura")
+    print(f"Hash independents               : {results['indep_memory']} bytes")
+    print(f"Doble hashing                   : {results['double_memory']} bytes")
+
+    print("\nTaxa de falsos positius")
+    print(f"Hash independents               : {results['indep_false_positive_rate']:.6f}")
+    print(f"Doble hashing                   : {results['double_false_positive_rate']:.6f}")
+    print()
+
+
+
+def print_ex5_commentary(results):
+    """
+    Comentari automàtic dels resultats de l'exercici 5.
+    """
+
+    print("Comentari dels resultats:")
+
+    if results["indep_memory"] == results["double_memory"]:
+        print("- La mida de les dues estructures és igual, perquè utilitzen el mateix m.")
+    else:
+        print("- La mida de les dues estructures és molt semblant.")
+
+    if results["double_insert_time"] < results["indep_insert_time"]:
+        print("- El doble hashing és més ràpid inserint elements, perquè només calcula dos hashos base.")
+    else:
+        print("- En aquesta execució el doble hashing no millora clarament la inserció.")
+
+    indep_total_lookup = results["indep_lookup_present"] + results["indep_lookup_absent"]
+    double_total_lookup = results["double_lookup_present"] + results["double_lookup_absent"]
+
+    if double_total_lookup < indep_total_lookup:
+        print("- El doble hashing també millora el temps total de consulta.")
+    else:
+        print("- En aquesta execució el temps total de consulta no millora clarament.")
+
+    print("- Les taxes de falsos positius són similars, ja que els paràmetres m i k són els mateixos.")
+    print("- El principal avantatge del doble hashing és reduir el cost de calcular hashos.")
+    print()
+
+
+
+def exercise_5_tests():
+    """
+    Proves de l'exercici 5 amb els tres subconjunts.
+    """
+
+    print("=" * 60)
+    print("EXERCICI 5 - COMPARATIVA FINAL")
+    print("=" * 60)
+
+    for requested_n in SIZES:
+        passwords = load_first_n_passwords(DATASET_DIR, requested_n)
+
+        print(f"Contrasenyes demanades          : {requested_n}")
+        print(f"Contrasenyes carregades         : {len(passwords)}")
+        print(f"Contrasenyes úniques carregades : {len(set(passwords))}")
+        print()
+
+        results = compare_independent_vs_double(
+            passwords,
+            false_positive_rate=FALSE_POSITIVE_RATE,
+            negative_sample_size=5000,
+        )
+
+        print_ex5_results(results)
+        print_ex5_commentary(results)
+
+
+# ============================================================
+# EXERCICI 6 - FILTRE DE BLOOM PER AL DATASET COMPLET
+# ============================================================
+
+
+
+def build_full_bloom_double_from_directory(
+    directory: str,
+    expected_elements: int,
+    false_positive_rate: float = 0.05,
+):
+    """
+    Construeix un filtre de Bloom amb doble hashing per al dataset indicat.
+
+    expected_elements és el nombre d'elements esperats que fem servir per calcular m i k.
+    Si només tenim una part del dataset, aquest valor hauria de ser coherent amb la part usada.
+    """
+
+    # Calculem els paràmetres òptims.
+    m, k, m_bytes = select_optimal_bloom_parameters(expected_elements, false_positive_rate)
+
+    # Creem el filtre amb doble hashing, que ha estat la millor versió temporalment.
+    bloom = BloomFilterDoubleHashing(size=m, num_hashes=k)
+
+    start = time.perf_counter()
+    added = 0
+
+    # Afegim totes les contrasenyes que trobem al directori.
+    for password in iter_passwords_from_directory(directory):
+        bloom.add(password)
+        added += 1
+
+    elapsed = time.perf_counter() - start
+
+    return bloom, added, m, k, m_bytes, elapsed
+
+
+
+def exercise_6_tests():
+    """
+    Prova de l'exercici 6.
+
+    IMPORTANT:
+    Si no tens el dataset complet de 41 GB, aquesta prova només construeix
+    el filtre per la part del dataset que tinguis dins DATASET_DIR.
+    """
+
+    print("=" * 60)
+    print("EXERCICI 6 - FILTRE DE BLOOM PER AL DATASET")
+    print("=" * 60)
+
+    # Si realment tens el dataset complet, pots posar 1_400_000_000.
+    # Si només tens una carpeta parcial, és millor estimar el nombre real d'elements esperats.
+    expected_elements = 1_400_000_000
+
+    bloom_full, added, m, k, m_bytes, elapsed = build_full_bloom_double_from_directory(
+        DATASET_DIR,
+        expected_elements=expected_elements,
+        false_positive_rate=FALSE_POSITIVE_RATE,
+    )
+
+    print("Versió utilitzada               : BloomFilterDoubleHashing")
+    print(f"Mida del filtre (bits)          : {m}")
+    print(f"Nombre de funcions hash         : {k}")
+    print(f"Mida aproximada (bytes)         : {m_bytes}")
+    print(f"Elements afegits                : {added}")
+    print(f"Temps de construcció            : {elapsed:.6f} s")
+    print()
+
+    test_passwords = [
+        "hola",
+        "1234",
+        "iloveyou",
+        "Awesome1",
+        "mmmmmmm",
+        "367026606991464",
+        "supertrooper2002",
+        "SpRyhdjd2002",
+        "593b04318425a33190ceaabab648376c",
+        "bnbd246GbB",
+    ]
+
+    print("Consultes finals:")
+
+    for pwd in test_passwords:
+        print(f"{pwd}: {bloom_full.contains(pwd)}")
+
+    print()
+
+
+# ============================================================
+# EXERCICI 8 - MIDA DE L'ALFABET
+# ============================================================
+
+
+
+def measure_sha1_speed(num_hashes=1_000_000):
+    """
+    Mesura quants hashos SHA-1 per segon pot calcular la màquina.
+    """
+
+    start = time.perf_counter()
+
+    for i in range(num_hashes):
+        # Convertim cada enter a bytes i calculem SHA-1.
+        data = str(i).encode("utf-8")
+        hashlib.sha1(data).hexdigest()
+
+    end = time.perf_counter()
+
+    elapsed = end - start
+    hashes_per_second = num_hashes / elapsed
+
+    return hashes_per_second, elapsed
+
+
+
+def max_attempts_exact_length(alphabet_size, password_length):
+    """
+    Calcula el nombre màxim d'intents si sabem la longitud exacta.
+
+    Si l'alfabet té A símbols i la contrasenya té longitud L,
+    el nombre de combinacions és A^L.
+    """
+
+    return alphabet_size ** password_length
+
+
+
+def max_attempts_up_to_length(alphabet_size, password_length):
+    """
+    Calcula el nombre màxim d'intents si provem totes les longituds de 1 fins a L.
+    """
+
+    total = 0
+
+    for length in range(1, password_length + 1):
+        total += alphabet_size ** length
+
+    return total
+
+
+
+def seconds_to_readable_time(seconds):
+    """
+    Converteix segons a una forma més fàcil de llegir.
+    """
+
+    minutes = seconds / 60
+    hours = minutes / 60
+    days = hours / 24
+    years = days / 365
+
+    if seconds < 60:
+        return f"{seconds:.2f} segons"
+    elif minutes < 60:
+        return f"{minutes:.2f} minuts"
+    elif hours < 24:
+        return f"{hours:.2f} hores"
+    elif days < 365:
+        return f"{days:.2f} dies"
+    else:
+        return f"{years:.2f} anys"
+
+
+
+def exercise_8_tests():
+    """
+    Proves de l'exercici 8.
+    """
+
+    print("=" * 60)
+    print("EXERCICI 8 - MIDA DE L'ALFABET")
+    print("=" * 60)
+
+    # Aquestes longituds s'han d'ajustar a les longituds reals obtingudes a l'exercici 7.
+    password_lengths = [4, 5, 6, 7, 8]
+
+    # Alfabet numèric: dígits del 0 al 9.
+    numeric_alphabet_size = 10
+
+    # Alfabet alfanumèric: 26 minúscules + 26 majúscules + 10 dígits.
+    alphanumeric_alphabet_size = 62
+
+    # Mesurem la velocitat SHA-1 de la màquina.
+    hashes_per_second, elapsed = measure_sha1_speed(num_hashes=1_000_000)
+
+    print("Hashos SHA-1 calculats          : 1.000.000")
+    print(f"Temps emprat                    : {elapsed:.6f} s")
+    print(f"Velocitat SHA-1                 : {hashes_per_second:.2f} hashos/s")
+    print()
+
+    for length in password_lengths:
+        # Nombre d'intents si la contrasenya només té dígits.
+        numeric_attempts = max_attempts_exact_length(numeric_alphabet_size, length)
+
+        # Nombre d'intents si la contrasenya és alfanumèrica.
+        alphanumeric_attempts = max_attempts_exact_length(alphanumeric_alphabet_size, length)
+
+        # Temps màxim estimat per cada cas.
+        numeric_time = numeric_attempts / hashes_per_second
+        alphanumeric_time = alphanumeric_attempts / hashes_per_second
+
+        print("=" * 60)
+        print(f"Longitud de contrasenya: {length}")
+        print("=" * 60)
+
+        print("Alfabet numèric")
+        print(f"Nombre màxim de hashos          : {numeric_attempts}")
+        print(f"Temps màxim estimat             : {seconds_to_readable_time(numeric_time)}")
+        print()
+
+        print("Alfabet alfanumèric")
+        print(f"Nombre màxim de hashos          : {alphanumeric_attempts}")
+        print(f"Temps màxim estimat             : {seconds_to_readable_time(alphanumeric_time)}")
+        print()
+
+
+# ============================================================
+# EXECUCIÓ PRINCIPAL
+# ============================================================
+
+
+if __name__ == "__main__":
+    # Pots comentar o descomentar els exercicis segons el que vulguis executar.
+
+    exercise_1_tests()
+    exercise_2_tests()
+    exercise_3_tests()
+    exercise_4_tests()
+    exercise_5_tests()
+
+    # Compte: aquest exercici pot consumir molta memòria i temps si poses expected_elements = 1_400_000_000.
+    # Descomenta'l només quan vulguis construir el filtre gran.
+    # exercise_6_tests()
+
+    exercise_8_tests()
